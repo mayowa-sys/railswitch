@@ -26,6 +26,32 @@ jobs:
       - run: npm run lint --if-present
       - run: npm run build --if-present
       - run: npm test || true
+      # AI guardrail + offline eval suite. Unlike the full suite above (which
+      # tolerates the DB-dependent tests), this step must pass.
+      - run: npm run test:ai
+
+  dunning-eval:
+    # Live model eval. Runs only when the GEMINI_API_KEY secret is set;
+    # fails the job if pass rates drop below evals/dunning/thresholds.json.
+    needs: ci
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: services/engine/package-lock.json
+      - run: npm ci
+      - run: npm run eval:dunning -- --samples 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dunning-eval-report
+          path: services/engine/evals/dunning/results/
+          if-no-files-found: ignore
 
   deploy:
     needs: ci
