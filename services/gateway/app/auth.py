@@ -1,8 +1,17 @@
+import hashlib
+import logging
+import os
 import re
 from dataclasses import dataclass
+from typing import Any
+
+import asyncpg
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-import os
+
+from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 bearer_scheme = HTTPBearer()
 optional_bearer_scheme = HTTPBearer(auto_error=False)
@@ -65,6 +74,21 @@ async def get_current_merchant_with_portal(
 
     return await get_current_merchant(credentials if credentials else None)  # type: ignore[arg-type]
 
+async def _find_api_key(key_hash: str, merchant_id: str) -> Any:
+    """Look up a key. api_keys has row-level security, so name the merchant first."""
+    conn = await asyncpg.connect(settings.DATABASE_URL, timeout=5, command_timeout=5)
+    try:
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT set_config('app.current_merchant_id', $1, true)", merchant_id
+            )
+            return await conn.fetchrow(
+                "SELECT merchant_id, revoked_at FROM api_keys WHERE key_hash = $1", key_hash
+            )
+    finally:
+        await conn.close(timeout=5)
+
+
 async def get_current_merchant(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ) -> ApiKeyRecord:
@@ -81,28 +105,17 @@ async def get_current_merchant(
     mode = m.group(1)
     merchant_id = m.group(2)
 
-    # Verify the key hash against the database
-    import hashlib
+    # Fail closed: a key that can't be checked is never accepted.
     key_hash = hashlib.sha256(token.encode()).hexdigest()
     try:
-        import os
-        pool = await asyncpg.create_pool(os.getenv("DATABASE_URL"))  # noqa: F821  # type: ignore[name-defined]
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, merchant_id, revoked_at FROM api_keys WHERE key_hash = $1",
-                key_hash,
-            )
-            await pool.close()
-            if not row:
-                raise HTTPException(status_code=401, detail="Invalid API Key")
-            if row["revoked_at"]:
-                raise HTTPException(status_code=401, detail="API Key has been revoked")
-            if row["merchant_id"] != merchant_id:
-                raise HTTPException(status_code=401, detail="Invalid API Key")
-    except HTTPException:
-        raise
-    except Exception:
-        # If DB is unreachable, fall back to format-only check (demo mode)
-        pass
+        row = await _find_api_key(key_hash, merchant_id)
+    except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        logger.error("API key lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Could not verify API Key") from exc
+
+    if row is None or row["merchant_id"] != merchant_id:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
+    if row["revoked_at"]:
+        raise HTTPException(status_code=401, detail="API Key has been revoked")
 
     return ApiKeyRecord(merchant_id=merchant_id, mode=mode)
